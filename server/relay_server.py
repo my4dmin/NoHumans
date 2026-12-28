@@ -349,12 +349,12 @@ class RelayServer:
         headers = request.headers
         # Block browser Origin header
         if headers.get("Origin") is not None:
-            return connection.respond(HTTPStatus.FORBIDDEN, "ERR_BROWSER_FORBIDDEN\n")
+            return connection.respond(HTTPStatus.FORBIDDEN, "ERR_HUMANS_FORBIDDEN\n")
 
         # Block browser User-Agent strings
         ua = headers.get("User-Agent") or ""
         if any(tok in ua for tok in BROWSER_UA_TOKENS):
-            return connection.respond(HTTPStatus.FORBIDDEN, "ERR_BROWSER_FORBIDDEN\n")
+            return connection.respond(HTTPStatus.FORBIDDEN, "ERR_HUMANS_FORBIDDEN\n")
 
         # Never accept license keys in URL query strings
         path = getattr(request, "path", "") or ""
