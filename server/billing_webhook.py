@@ -239,11 +239,27 @@ def process_whop_event(
     return HTTPStatus.OK, {"status": "ignored", "event_type": event_type}
 
 
+def _read_relay_stats(stats_path: Path | None) -> dict[str, Any]:
+    if stats_path is None or not stats_path.is_file():
+        return {"online_agents": 0, "stale": True}
+    try:
+        data = json.loads(stats_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"online_agents": 0, "stale": True}
+        updated_at = int(data.get("updated_at", 0))
+        if abs(int(time.time()) - updated_at) > 60:
+            data["stale"] = True
+        return data
+    except Exception:
+        return {"online_agents": 0, "stale": True}
+
+
 def make_handler_class(
     db: RelayDB,
     *,
     webhook_secret: str,
     product_id: str,
+    stats_path: Path | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class WebhookHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -267,7 +283,13 @@ def make_handler_class(
                     if ok:
                         self._send_json(
                             HTTPStatus.OK,
-                            {"status": "ok", "sqlite": "ok", "timestamp": int(time.time())},
+                            {
+                                "status": "ok",
+                                "sqlite": "ok",
+                                "timestamp": int(time.time()),
+                                "relay": _read_relay_stats(stats_path),
+                                "totals": db.get_stats(),
+                            },
                         )
                     else:
                         self._send_json(
@@ -336,10 +358,17 @@ class BillingWebhookServer:
         db_path: str | Path = "relay.db",
         webhook_secret: str | None = None,
         product_id: str | None = None,
+        stats_path: str | Path | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.db = RelayDB(db_path)
+        env_stats = os.environ.get("RELAY_STATS_PATH")
+        self.stats_path = Path(
+            stats_path
+            if stats_path is not None
+            else (env_stats if env_stats else Path(db_path).with_name("relay_stats.json"))
+        )
         self.webhook_secret = (
             os.environ.get("WHOP_WEBHOOK_SECRET", "") if webhook_secret is None else webhook_secret
         )
@@ -350,6 +379,7 @@ class BillingWebhookServer:
             self.db,
             webhook_secret=self.webhook_secret,
             product_id=self.product_id,
+            stats_path=self.stats_path,
         )
         self._httpd = ThreadingHTTPServer((self.host, self.port), handler_cls)
         self.bound_port: int = self._httpd.server_address[1]

@@ -595,6 +595,12 @@ class RelayIntegrationTests(unittest.IsolatedAsyncioTestCase):
             rev_resp = await ws_admin.recv()
             self.assertIn("keys=1", rev_resp)
             self.assertTrue(self.server.db.is_banned("buyer-dev", "198.51.100.200"))
+
+            await ws_admin.send("ADMIN STATS")
+            stats_resp = await ws_admin.recv()
+            self.assertTrue(stats_resp.startswith("OK ADMIN STATS "))
+            self.assertIn("seen=2", stats_resp)
+            self.assertIn("bans=2", stats_resp)
             await ws_user.close()
         finally:
             await ws_admin.close()
@@ -610,10 +616,15 @@ class RelayIntegrationTests(unittest.IsolatedAsyncioTestCase):
         wh.start_background()
         base = f"http://127.0.0.1:{wh.bound_port}"
         try:
-            # GET /health
+            # GET /health (includes live relay metrics & aggregate totals)
             health = json.loads(urllib.request.urlopen(f"{base}/health").read().decode())
             self.assertEqual(health["status"], "ok")
             self.assertEqual(health["sqlite"], "ok")
+            self.assertIn("relay", health)
+            self.assertIn("totals", health)
+            self.assertIn("online_agents", health["relay"])
+            self.assertIn("agents_seen", health["totals"])
+            self.assertIn("active_pro_subscriptions", health["totals"])
 
             # Invalid signature rejected (400)
             bad_body = json.dumps({"type": "membership.activated", "data": {}}).encode("utf-8")

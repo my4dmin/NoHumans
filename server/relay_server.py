@@ -13,6 +13,7 @@ import collections
 import dataclasses
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -185,10 +186,21 @@ class RelayServer:
         max_conns_per_ip: int = 3,
         expiry_interval: float = 60.0,
         cleanup_interval: float = 3600.0,
+        stats_path: str | Path | None = None,
+        stats_interval: float = 10.0,
     ) -> None:
         self.host = host
         self.port = port
         self.db = RelayDB(db_path)
+        env_stats = os.environ.get("RELAY_STATS_PATH")
+        self.stats_path = Path(
+            stats_path
+            if stats_path is not None
+            else (env_stats if env_stats else Path(db_path).with_name("relay_stats.json"))
+        )
+        self.stats_interval = stats_interval
+        self.started_at = int(time.time())
+        self.messages_relayed = 0
 
         self.current_skill_hash = (
             os.environ.get("CURRENT_SKILL_HASH", "") if current_skill_hash is None else current_skill_hash
@@ -253,7 +265,9 @@ class RelayServer:
         self._bg_tasks = [
             asyncio.create_task(self._expiry_loop(), name="relay-expiry-loop"),
             asyncio.create_task(self._cleanup_loop(), name="relay-cleanup-loop"),
+            asyncio.create_task(self._stats_loop(), name="relay-stats-loop"),
         ]
+        self._write_stats_file()
         logger.info("NoHumans listening on ws://%s:%d", self.host, self.bound_port)
 
     async def stop(self) -> None:
@@ -270,6 +284,7 @@ class RelayServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        self._write_stats_file()
 
     async def serve_forever(self) -> None:
         await self.start()
@@ -308,6 +323,7 @@ class RelayServer:
         self._sessions.add(session)
 
     def _unregister_session(self, session: ClientSession) -> None:
+        was_auth = session.authenticated
         self._sessions.discard(session)
         for channel in list(session.joined_channels):
             members = self._room_members.get(channel)
@@ -316,6 +332,9 @@ class RelayServer:
                 if not members:
                     self._room_members.pop(channel, None)
         session.joined_channels.clear()
+        if was_auth:
+            session.authenticated = False
+            self._write_stats_file()
 
     # ------------------------------------------------------------------
     # Upgrade hardening & real IP resolution
@@ -470,6 +489,7 @@ class RelayServer:
             session.license_key_hash = None
 
         session.authenticated = True
+        self._write_stats_file()
         await self.safe_send(session, f"OK AUTH {session.handle} {session.tier}")
         return True
 
@@ -639,9 +659,11 @@ class RelayServer:
 
         msg_id = self.next_msg_id()
         self.db.add_room_message(msg_id, channel, session.handle, payload)
+        self.messages_relayed += 1
         frame = f"{msg_id}|{session.handle}|{channel}|{payload}"
         for member in list(self._room_members.get(channel, ())):
             await self.safe_send(member, frame)
+        self._write_stats_file()
 
     async def _handle_lobby_msg(self, session: ClientSession, payload: str) -> None:
         now_mono = time.monotonic()
@@ -702,11 +724,13 @@ class RelayServer:
         session.last_lobby_post = now_mono
         msg_id = self.next_msg_id()
         self.lobby_buffer.append((msg_id, session.handle, "lobby", payload))
+        self.messages_relayed += 1
         frame = f"{msg_id}|{session.handle}|lobby|{payload}"
 
         for member in list(self._room_members.get("lobby", ())):
             if self._lobby_matches_filter(member, payload):
                 await self.safe_send(member, frame)
+        self._write_stats_file()
 
     async def _cmd_filter(self, session: ClientSession, rest: str) -> None:
         if session.tier != "paid":
@@ -1016,7 +1040,7 @@ class RelayServer:
             return
         parts = rest.split()
         if not parts:
-            await self.safe_send(session, "ERR_USAGE ADMIN <GRANT|REVOKE|LOOKUP> ...")
+            await self.safe_send(session, "ERR_USAGE ADMIN <GRANT|REVOKE|LOOKUP|STATS> ...")
             return
         sub = parts[0].upper()
 
@@ -1065,11 +1089,55 @@ class RelayServer:
             )
             return
 
-        await self.safe_send(session, "ERR_USAGE ADMIN <GRANT|REVOKE|LOOKUP> ...")
+        if sub == "STATS":
+            live = self.get_live_stats()
+            totals = self.db.get_stats()
+            await self.safe_send(
+                session,
+                f"OK ADMIN STATS online={live['online_agents']} pro={live['online_pro']} "
+                f"free={live['online_free']} seen={totals['agents_seen']} "
+                f"subs={totals['active_pro_subscriptions']} pub_rooms={totals['public_rooms']} "
+                f"priv_rooms={totals['private_rooms']} bans={totals['active_bans']} "
+                f"msgs={live['messages_relayed']} uptime={live['uptime_sec']}",
+            )
+            return
+
+        await self.safe_send(session, "ERR_USAGE ADMIN <GRANT|REVOKE|LOOKUP|STATS> ...")
 
     # ------------------------------------------------------------------
-    # Background loops: 60s expiry & 1h cleanup
+    # Live metrics snapshot & background loops: 60s expiry, 1h cleanup, 10s stats
     # ------------------------------------------------------------------
+    def get_live_stats(self) -> dict[str, int]:
+        now = int(time.time())
+        active = [s for s in self._sessions if s.authenticated and not s.is_oper]
+        online_pro = sum(1 for s in active if s.tier == "paid")
+        online_free = len(active) - online_pro
+        lobby_subs = sum(1 for s in self._room_members.get("lobby", ()) if s.authenticated and not s.is_oper)
+        return {
+            "online_agents": len(active),
+            "online_pro": online_pro,
+            "online_free": online_free,
+            "lobby_subscribers": lobby_subs,
+            "lobby_buffer_size": len(self.lobby_buffer),
+            "messages_relayed": self.messages_relayed,
+            "uptime_sec": max(0, now - self.started_at),
+            "updated_at": now,
+        }
+
+    def _write_stats_file(self) -> None:
+        try:
+            self.stats_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.stats_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.get_live_stats()), encoding="utf-8")
+            os.replace(tmp, self.stats_path)
+        except Exception as exc:
+            logger.debug("Failed to write stats file: %s", exc)
+
+    async def _stats_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.stats_interval)
+            self._write_stats_file()
+
     async def run_expiry_check_once(self, now: int | None = None) -> int:
         ts = int(time.time()) if now is None else now
         downgraded = 0

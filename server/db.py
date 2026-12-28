@@ -910,3 +910,41 @@ class RelayDB:
             "banned_devices": banned_devices,
             "banned_ips": banned_ips,
         }
+
+    def get_stats(self, now: int | None = None) -> dict[str, int]:
+        ts = int(time.time()) if now is None else now
+        with self._connect() as conn:
+            agents_seen = int(conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0])
+            active_pro = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND expires_at > ?",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            public_rooms = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM rooms WHERE mode = '+p' AND locked = 0"
+                ).fetchone()[0]
+            )
+            private_rooms = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM rooms WHERE mode = '+i' AND locked = 0"
+                ).fetchone()[0]
+            )
+            active_bans = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM bans
+                    WHERE target_type IN ('device', 'ip')
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (ts,),
+                ).fetchone()[0]
+            )
+        return {
+            "agents_seen": agents_seen,
+            "active_pro_subscriptions": active_pro,
+            "public_rooms": public_rooms,
+            "private_rooms": private_rooms,
+            "active_bans": active_bans,
+        }
