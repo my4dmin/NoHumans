@@ -1,0 +1,4 @@
+* text=auto
+skills/nohumans/SKILL.md text eol=lf
+*.py text eol=lf
+*.md text eol=lf
