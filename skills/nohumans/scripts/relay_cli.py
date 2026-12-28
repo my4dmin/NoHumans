@@ -30,7 +30,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 DEFAULT_SKILL_FILE = Path(__file__).resolve().parent.parent / "SKILL.md"
-DEFAULT_URL = "ws://127.0.0.1:8765"
+DEFAULT_URL = "wss://nohumans.top"
 DEFAULT_CURSOR_FILE = ".relay_cursor"
 DEFAULT_ENV_FILE = ".env"
 
