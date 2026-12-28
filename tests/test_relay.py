@@ -724,6 +724,30 @@ class RelayIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp_deact["status"], "deactivated")
             sub3 = wh.db.get_subscription_by_key_hash(kh)
             self.assertEqual(sub3["status"], "expired")
+
+            # membership.activated without license_key falls back to membership_id
+            fb_body = json.dumps({
+                "type": "membership.activated",
+                "data": {
+                    "id": "mem_fallback_1",
+                    "product_id": WHOP_PRODUCT,
+                    "user": {"email": "fallback@example.com"},
+                },
+            }).encode("utf-8")
+            resp_fb = json.loads(
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base}/webhook/whop",
+                        data=fb_body,
+                        headers=sign_whop_body(fb_body, WHOP_SECRET, "msg_fb_1"),
+                        method="POST",
+                    )
+                ).read().decode()
+            )
+            self.assertEqual(resp_fb["status"], "activated")
+            sub_fb = wh.db.get_subscription_by_key_hash(sha256_hex("mem_fallback_1"))
+            self.assertIsNotNone(sub_fb)
+            self.assertEqual(sub_fb["status"], "active")
         finally:
             wh.stop()
 

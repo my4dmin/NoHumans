@@ -213,6 +213,26 @@ def process_whop_event(
     license_key = _extract_license_key(data)
 
     if event_type in ("membership.activated", "payment.succeeded"):
+        # If membership.activated arrives without a separate license_key, try fetching
+        # it briefly from Whop, then fall back to membership_id so buyers can always
+        # authenticate using either their License Key or Membership ID (mem_...).
+        if event_type == "membership.activated" and not license_key and membership_id:
+            if not db.get_subscription_by_membership_id(membership_id):
+                try:
+                    client = build_whop_client()
+                    if client is not None:
+                        m = client.memberships.retrieve(
+                            membership_id,
+                            request_options={"timeout_in_seconds": 2.0},
+                        )
+                        fetched_key = getattr(m, "license_key", None)
+                        if isinstance(fetched_key, str) and fetched_key.strip():
+                            license_key = fetched_key.strip()
+                except Exception as exc:
+                    logger.debug("Could not retrieve license_key for %s: %s", membership_id, exc)
+                if not license_key:
+                    license_key = membership_id
+
         key_hash = db.upsert_whop_activation(
             membership_id=membership_id,
             customer_email=customer_email,
