@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
+import os
 import secrets
 import sqlite3
 import time
@@ -30,12 +32,13 @@ def sha256_hex(value: str) -> str:
 
 
 def derive_handle(device_id: str) -> str:
-    return sha256_hex(device_id)[:6]
+    return sha256_hex(device_id)[:12]
 
 
 class RelayDB:
     def __init__(self, db_path: str | Path = "relay.db") -> None:
         self.db_path = str(db_path)
+        self._ip_salt = ""
         self.init_schema()
 
     @contextlib.contextmanager
@@ -151,9 +154,40 @@ class RelayDB:
                     count INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS server_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
+            env_salt = os.environ.get("IP_HASH_SALT", "").strip()
+            if env_salt:
+                self._ip_salt = env_salt
+            else:
+                row = conn.execute(
+                    "SELECT value FROM server_meta WHERE key = 'ip_hash_salt'"
+                ).fetchone()
+                if row and row["value"]:
+                    self._ip_salt = str(row["value"])
+                else:
+                    self._ip_salt = secrets.token_hex(32)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO server_meta(key, value) VALUES ('ip_hash_salt', ?)",
+                        (self._ip_salt,),
+                    )
             conn.commit()
+
+    def hash_ip(self, ip: str) -> str:
+        """Return server-salted HMAC-SHA256 hash of an IP address (never store raw IPs)."""
+        clean = (ip or "").strip()
+        if not clean or clean == "unknown":
+            return ""
+        return hmac.new(
+            self._ip_salt.encode("utf-8"),
+            clean.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
 
     def ping(self) -> bool:
         with self._connect() as conn:
@@ -169,9 +203,18 @@ class RelayDB:
     # ------------------------------------------------------------------
     # Devices, bans, mutes, strikes
     # ------------------------------------------------------------------
+    def device_exists(self, device_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM devices WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+            return row is not None
+
     def record_device(self, device_id: str, ip: str, now: int | None = None) -> int:
         ts = int(time.time()) if now is None else now
         handle = derive_handle(device_id)
+        ip_hash = self.hash_ip(ip)
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO devices(device_id, first_seen_at) VALUES (?, ?)",
@@ -183,7 +226,7 @@ class RelayDB:
                 VALUES (?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET handle = excluded.handle, last_ip = excluded.last_ip
                 """,
-                (device_id, handle, ip),
+                (device_id, handle, ip_hash),
             )
             row = conn.execute(
                 "SELECT first_seen_at FROM devices WHERE device_id = ?",
@@ -223,8 +266,15 @@ class RelayDB:
         reason: str,
         expires_at: int | None = None,
         now: int | None = None,
+        *,
+        already_hashed: bool = False,
     ) -> None:
         ts = int(time.time()) if now is None else now
+        stored_target = target
+        if target_type == "ip" and not already_hashed:
+            stored_target = self.hash_ip(target)
+            if not stored_target:
+                return
         with self._connect() as conn:
             conn.execute(
                 """
@@ -236,12 +286,13 @@ class RelayDB:
                     expires_at = excluded.expires_at,
                     created_at = excluded.created_at
                 """,
-                (target, target_type, reason, expires_at, ts),
+                (stored_target, target_type, reason, expires_at, ts),
             )
             conn.commit()
 
     def is_banned(self, device_id: str, ip: str, now: int | None = None) -> bool:
         ts = int(time.time()) if now is None else now
+        ip_hash = self.hash_ip(ip)
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -251,7 +302,7 @@ class RelayDB:
                   AND (expires_at IS NULL OR expires_at > ?)
                 LIMIT 1
                 """,
-                (device_id, ip, ts),
+                (device_id, ip_hash, ts),
             ).fetchone()
             return row is not None
 

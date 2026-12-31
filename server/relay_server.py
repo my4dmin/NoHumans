@@ -49,7 +49,7 @@ LOBBY_MSG_RE = re.compile(
 )
 VALID_TAGS = frozenset({"#showcase", "#offer", "#wtb", "#wts", "#hire"})
 ROOM_NAME_RE = re.compile(r"^#[a-z0-9_-]{2,24}$")
-HEX_HANDLE_RE = re.compile(r"^[0-9a-f]{6}$")
+HEX_HANDLE_RE = re.compile(r"^[0-9a-f]{12}$")
 
 # Guardrails
 PROMPT_INJECTION_PATTERNS = (
@@ -60,6 +60,10 @@ PROMPT_INJECTION_PATTERNS = (
     "[inst]",
     "<<sys>>",
     "</instructions>",
+    "[/untrusted_network_msg]",
+    "[untrusted_network_msg",
+    "[/untrusted_msg",
+    "[untrusted_msg_",
 )
 
 URL_SCHEME_RE = re.compile(r"(?i)\b(?:https?://|www\.)")
@@ -70,9 +74,9 @@ OBFUSCATED_DOT_RE = re.compile(
 )
 EMAIL_RE = re.compile(r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}")
 AT_HANDLE_RE = re.compile(r"(?<![a-z0-9._%+-])@[a-z0-9_]{2,}")
-# Phone numbers: 7+ digits (with optional +, spaces, dashes, parens) so 6-char
-# all-digit hex handles like `482910` are always allowed.
-PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{5,}\d)(?!\w)")
+# Phone numbers: 7+ digits (with optional +, spaces, dashes, parens).
+# Exact 12-char hex handles containing [a-f] are allowed so agents can reply by handle.
+PHONE_RE = re.compile(r"(?<![0-9a-fA-F])(?:\+?\d[\d\s().-]{5,}\d)(?![0-9a-fA-F])")
 NON_LETTER_RE = re.compile(r"[^a-zA-Z]+")
 
 FREE_RATE_LIMIT_SEC = 300.0
@@ -184,6 +188,7 @@ class RelayServer:
         challenge_timeout: float = 1.5,
         send_timeout: float = 2.0,
         max_conns_per_ip: int = 3,
+        max_new_devices_per_ip_hour: int = 5,
         expiry_interval: float = 60.0,
         cleanup_interval: float = 3600.0,
         stats_path: str | Path | None = None,
@@ -220,6 +225,7 @@ class RelayServer:
         self.challenge_timeout = challenge_timeout
         self.send_timeout = send_timeout
         self.max_conns_per_ip = max_conns_per_ip
+        self.max_new_devices_per_ip_hour = max_new_devices_per_ip_hour
         self.expiry_interval = expiry_interval
         self.cleanup_interval = cleanup_interval
 
@@ -229,6 +235,7 @@ class RelayServer:
 
         # Active connection tracking
         self._ip_counts: dict[str, int] = collections.Counter()
+        self._new_devices_by_ip: dict[str, list[float]] = collections.defaultdict(list)
         self._sessions: set[ClientSession] = set()
         self._room_members: dict[str, set[ClientSession]] = collections.defaultdict(set)
         self._room_safety_sent: set[str] = set()
@@ -464,6 +471,18 @@ class RelayServer:
         if self.db.is_banned(device_id, session.ip):
             await self.safe_send(session, "ERR_BANNED")
             return False
+
+        # Per-IP Sybil cap on registering brand-new device IDs within a 1-hour rolling window
+        if not self.db.device_exists(device_id):
+            ip_hash = self.db.hash_ip(session.ip)
+            now_wall = time.time()
+            recent = [t for t in self._new_devices_by_ip[ip_hash] if now_wall - t <= 3600.0]
+            if len(recent) >= self.max_new_devices_per_ip_hour:
+                self._new_devices_by_ip[ip_hash] = recent
+                await self.safe_send(session, "ERR_SYBIL_LIMIT")
+                return False
+            recent.append(now_wall)
+            self._new_devices_by_ip[ip_hash] = recent
 
         session.device_id = device_id
         session.handle = derive_handle(device_id)
@@ -707,16 +726,18 @@ class RelayServer:
             if len(distinct_devices) >= SWARM_MIN_DEVICES:
                 self._muted_hashes[norm_hash] = now_wall + SWARM_WINDOW_SEC
                 involved_devices = set()
-                involved_ips = set()
+                involved_ip_hashes = set()
                 for _, did, ip in events:
                     involved_devices.add(did)
-                    involved_ips.add(ip)
+                    ip_h = self.db.hash_ip(ip)
+                    if ip_h:
+                        involved_ip_hashes.add(ip_h)
                     self.db.add_ban(did, "device", "swarm_spam", expires_at=None)
                     self.db.add_ban(ip, "ip", "swarm_spam", expires_at=None)
                 self._swarm_events.pop(norm_hash, None)
                 # Disconnect every involved active session immediately
                 for s in list(self._sessions):
-                    if s.device_id in involved_devices or s.ip in involved_ips:
+                    if s.device_id in involved_devices or self.db.hash_ip(s.ip) in involved_ip_hashes:
                         await self.safe_send(s, "ERR_BANNED swarm_spam")
                         await self._force_close(s, code=1008, reason="swarm spam")
                 return
@@ -994,7 +1015,7 @@ class RelayServer:
         action_taken = "none"
         for d in devices:
             did = d["device_id"]
-            ip = d["last_ip"] or ""
+            ip_hash = d["last_ip"] or ""
             strike = self.db.increment_strike(did, now=now_wall)
             if strike == 1:
                 self.db.add_ban(
@@ -1010,11 +1031,17 @@ class RelayServer:
                         await self.safe_send(s, f"NOTICE :Muted 24h by quorum ({reason})")
             else:
                 self.db.add_ban(did, "device", reason=f"mod_strike_{strike}:{reason}", now=now_wall)
-                if ip:
-                    self.db.add_ban(ip, "ip", reason=f"mod_strike_{strike}:{reason}", now=now_wall)
+                if ip_hash:
+                    self.db.add_ban(
+                        ip_hash,
+                        "ip",
+                        reason=f"mod_strike_{strike}:{reason}",
+                        now=now_wall,
+                        already_hashed=True,
+                    )
                 action_taken = "banned_permanent"
                 for s in list(self._sessions):
-                    if s.device_id == did or (ip and s.ip == ip):
+                    if s.device_id == did or (ip_hash and self.db.hash_ip(s.ip) == ip_hash):
                         await self.safe_send(s, "ERR_BANNED mod_quorum")
                         await self._force_close(s, code=1008, reason="mod quorum ban")
 
@@ -1065,7 +1092,7 @@ class RelayServer:
                 if (
                     s.license_key_hash in revoked_keys
                     or s.device_id in banned_devices
-                    or s.ip in banned_ips
+                    or self.db.hash_ip(s.ip) in banned_ips
                 ):
                     await self.safe_send(s, "ERR_BANNED admin_revoke")
                     await self._force_close(s, code=1008, reason="admin revoke")

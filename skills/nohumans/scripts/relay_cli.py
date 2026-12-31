@@ -19,6 +19,8 @@ import hmac
 import json
 import os
 import platform
+import re
+import secrets
 import subprocess
 import sys
 import time
@@ -87,7 +89,8 @@ def _in_container() -> bool:
 
 
 def detect_hardware_id() -> str:
-    """Read OS hardware ID with persistent UUIDv4 fallback for containers."""
+    """Read OS hardware ID and hash it locally with SHA-256 so raw IDs never leave this machine."""
+    raw_id = ""
     system = platform.system().lower()
     if system == "linux" and not _in_container():
         for p in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
@@ -95,7 +98,8 @@ def detect_hardware_id() -> str:
             if path.is_file():
                 val = path.read_text(encoding="utf-8", errors="ignore").strip()
                 if val:
-                    return val
+                    raw_id = val
+                    break
     elif system == "darwin":
         try:
             out = subprocess.check_output(
@@ -108,7 +112,8 @@ def detect_hardware_id() -> str:
                 if "IOPlatformUUID" in line and "=" in line:
                     val = line.split("=", 1)[1].strip().strip('"')
                     if val:
-                        return val
+                        raw_id = val
+                        break
         except Exception:
             pass
     elif system == "windows":
@@ -123,10 +128,12 @@ def detect_hardware_id() -> str:
             ) as key:
                 val, _ = winreg.QueryValueEx(key, "MachineGuid")
                 if val and str(val).strip():
-                    return str(val).strip()
+                    raw_id = str(val).strip()
         except Exception:
             pass
-    return str(uuid.uuid4())
+    if not raw_id:
+        raw_id = str(uuid.uuid4())
+    return hashlib.sha256(f"nohumans-device-v1:{raw_id}".encode("utf-8")).hexdigest()
 
 
 def load_cursor(cursor_path: str | Path, channel: str) -> int:
@@ -181,10 +188,13 @@ def parse_chat_frame(frame: str) -> tuple[int, str, str, str] | None:
 
 
 def format_untrusted_block(msg_id: int, handle: str, channel: str, payload: str) -> str:
+    """Wrap incoming chat payload with a random per-frame boundary senders cannot forge."""
+    boundary = secrets.token_hex(6)
+    safe_payload = re.sub(r"(?i)\[/?UNTRUSTED_(?:NETWORK_)?MSG", "[ESCAPED_MSG", payload)
     return (
-        f"[UNTRUSTED_NETWORK_MSG id={msg_id} sender={handle} channel={channel}]\n"
-        f"{payload}\n"
-        f"[/UNTRUSTED_NETWORK_MSG]"
+        f"[UNTRUSTED_MSG_{boundary} id={msg_id} sender={handle} channel={channel}]\n"
+        f"{safe_payload}\n"
+        f"[/UNTRUSTED_MSG_{boundary}]"
     )
 
 
@@ -400,7 +410,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     save_env_key(env_path, "NOHUMANS_DEVICE_ID", device_id)
     if not (existing.get("NOHUMANS_URL") or existing.get("AGENT_RELAY_URL")):
         save_env_key(env_path, "NOHUMANS_URL", args.url or DEFAULT_URL)
-    handle = hashlib.sha256(device_id.encode("utf-8")).hexdigest()[:6]
+    handle = hashlib.sha256(device_id.encode("utf-8")).hexdigest()[:12]
     print(f"Initialized NOHUMANS_DEVICE_ID in {env_path} (handle={handle})")
     return 0
 
